@@ -1,11 +1,14 @@
 plugins {
     id 'java'
-    id 'com.github.johnrengelman.shadow' version '7.1.2'
+    id 'com.gradleup.shadow' version '8.3.6'
 }
 
 group 'org.servicraft'
 version '1.0.0'
-sourceCompatibility = '1.8'
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
 
 repositories {
     mavenCentral()
@@ -38,17 +41,27 @@ repositories {
 dependencies {
     compileOnly 'org.spigotmc:spigot-api:1.21.3-R0.1-SNAPSHOT'
     compileOnly 'net.milkbowl.vault:VaultAPI:1.7'
-    compileOnly 'com.github.leaderos-net:leaderos-plugin:1.1.0'
-    compileOnly 'mysql:mysql-connector-java:8.0.33'
+    compileOnly('com.github.leaderos-net.leaderos-plugin:leaderos-bukkit:1.1.0') { transitive = false }
+    compileOnly 'com.mysql:mysql-connector-j:8.0.33'
     implementation 'com.h2database:h2:2.2.224'
+    implementation 'com.zaxxer:HikariCP:6.2.1'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testImplementation 'org.mockito:mockito-core:5.17.0'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
+    testRuntimeOnly 'com.mysql:mysql-connector-j:8.0.33'
 }
 
+configurations.testImplementation.extendsFrom(configurations.compileOnly)
+test { useJUnitPlatform() }
+
 jar {
-    // No se incluyen las dependencias compileOnly en el JAR.
+    archiveClassifier.set('plain')
 }
 
 shadowJar {
     // El JAR final incluirá las dependencias necesarias, sin clasificador extra
     archiveClassifier.set('')
-    destinationDirectory.set(file("/Users/ipozow/Downloads/testserver/server1/plugins"))
+    relocate 'com.zaxxer.hikari', 'org.servicraft.servidirectorios.lib.hikari'
 }
+
+assemble.dependsOn shadowJar

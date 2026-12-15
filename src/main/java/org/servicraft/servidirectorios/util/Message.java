@@ -1,11 +1,13 @@
 package org.servicraft.servidirectorios.util;
 
 import org.bukkit.ChatColor;
-import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 
 public enum Message {
     PLUGIN_ENABLED("plugin-enabled", "Servidirectorios habilitado."),
@@ -84,7 +86,17 @@ public enum Message {
     MONTH_10("month-10", "octubre"),
     MONTH_11("month-11", "noviembre"),
     MONTH_12("month-12", "diciembre"),
-    STATS_BACK("stats-back", "&fVolver");
+    STATS_BACK("stats-back", "&fVolver"),
+    DEFAULT_DESCRIPTION("default-description", "Tienda de {name}"),
+    CREDIT_AMOUNT("credit-amount", "&b{amount} créditos"),
+    MONEY_AMOUNT("money-amount", "&a${amount} servi&2dólares"),
+    DATABASE_ERROR("database-error", "&cEl directorio no está disponible. Inténtalo más tarde."),
+    SLOT_CHANGED("slot-changed", "&eEl puesto cambió o tiene una operación pendiente. Vuelve a abrir el menú."),
+    REFUND_FAILED("refund-failed", "&cNo se pudo devolver el saldo. El directorio se conservó."),
+    PAYMENT_RETURNED("payment-returned", "&eNo se pudo guardar la compra. Te devolvimos el saldo."),
+    PAYMENT_REVIEW("payment-review", "&eLa operación requiere revisión. Contacta a un administrador antes de repetirla."),
+    LOCATION_UNAVAILABLE("location-unavailable", "&cEl destino ya no está disponible."),
+    TEXT_TOO_LONG("text-too-long", "&cEl título admite hasta 32 caracteres y la descripción hasta 100, incluidos los colores.");
 
     private static YamlConfiguration config;
     private final String path;
@@ -101,11 +113,18 @@ public enum Message {
             plugin.saveResource("messages.yml", false);
         }
         config = YamlConfiguration.loadConfiguration(file);
+        // Existing installations keep their translations and gain newly bundled keys.
+        try (var defaults = new InputStreamReader(Objects.requireNonNull(plugin.getResource("messages.yml")), StandardCharsets.UTF_8)) {
+            config.setDefaults(YamlConfiguration.loadConfiguration(defaults));
+        } catch (java.io.IOException e) {
+            plugin.getLogger().warning(e.getMessage());
+        }
     }
 
     public String get() {
         if (config == null) return ChatColor.translateAlternateColorCodes('&', def);
-        String val = config.getString(path, def);
+        String val = config.getString(path);
+        if (val == null) val = def;
         return ChatColor.translateAlternateColorCodes('&', val);
     }
 }

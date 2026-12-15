@@ -1,485 +1,314 @@
 package org.servicraft.servidirectorios.database;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.servicraft.servidirectorios.economy.Order;
+import org.servicraft.servidirectorios.model.Catalog;
+import org.servicraft.servidirectorios.model.Slot;
+import org.servicraft.servidirectorios.model.Slot.Position;
+import org.servicraft.servidirectorios.model.Slot.Tariff;
+
 import java.io.File;
+import java.sql.*;
+import java.util.*;
+import java.util.logging.Logger;
 
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.ArrayList;
-import java.util.List;
+/** Blocking JDBC operations. Apart from startup/shutdown, only called on worker threads. */
+public final class DatabaseManager implements AutoCloseable {
+    private final HikariDataSource pool;
 
-import org.bukkit.Location;
-import org.bukkit.Bukkit;
-import org.bukkit.Material;
-import org.servicraft.servidirectorios.model.Shortcut;
-
-public class DatabaseManager {
-
-    private static Connection connection;
-    private static String dbType;
-
-    public static void init(JavaPlugin plugin) {
-        FileConfiguration config = plugin.getConfig();
-        String type = config.getString("database.type", "h2");
-        dbType = type.toLowerCase();
-        if (dbType.equals("mysql")) {
-            String host = config.getString("database.mysql.host");
-            String port = config.getString("database.mysql.port");
-            String db = config.getString("database.mysql.database");
-            String user = config.getString("database.mysql.username");
-            String pass = config.getString("database.mysql.password");
-            String url = "jdbc:mysql://" + host + ":" + port + "/" + db + "?useSSL=false&autoReconnect=true";
-            try {
-                connection = DriverManager.getConnection(url, user, pass);
-                createTables();
-            } catch (SQLException e) {
-                e.printStackTrace();
-                connection = null;
-            }
+    public static DatabaseManager open(JavaPlugin plugin, Catalog catalog) throws SQLException {
+        FileConfiguration cfg = plugin.getConfig();
+        HikariConfig config = new HikariConfig();
+        if ("mysql".equalsIgnoreCase(cfg.getString("database.type"))) {
+            String prefix = "database.mysql.";
+            config.setJdbcUrl("jdbc:mysql://" + cfg.getString(prefix + "host") + ":" + cfg.getString(prefix + "port")
+                    + "/" + cfg.getString(prefix + "database") + "?connectTimeout=5000&socketTimeout=10000");
+            config.setUsername(cfg.getString(prefix + "username"));
+            config.setPassword(cfg.getString(prefix + "password"));
         } else {
-            String fileName = config.getString("database.file", "database");
-            File dataFolder = plugin.getDataFolder();
-            if (!dataFolder.exists()) {
-                dataFolder.mkdirs();
-            }
-            // Use absolute path to satisfy H2 requirement for explicit file locations
-            String url = "jdbc:h2:" + new File(dataFolder, fileName).getAbsolutePath();
+            File file = new File(plugin.getDataFolder(), cfg.getString("database.file", "database"));
+            config.setDriverClassName("org.h2.Driver");
+            config.setJdbcUrl("jdbc:h2:" + file.getAbsolutePath());
+            config.setUsername("sa");
+            config.setPassword("");
+        }
+        return new DatabaseManager(config, catalog, plugin.getLogger());
+    }
+
+    public DatabaseManager(HikariConfig config, Catalog catalog, Logger logger) throws SQLException {
+        config.setMaximumPoolSize(6);
+        config.setMinimumIdle(1);
+        config.setConnectionTimeout(5000);
+        pool = new HikariDataSource(config);
+        try (Connection db = pool.getConnection()) {
+            Schema.initialize(db, catalog, logger);
+        } catch (SQLException | RuntimeException e) {
+            pool.close();
+            throw e;
+        }
+    }
+
+    @Override public void close() { pool.close(); }
+
+    @FunctionalInterface
+    private interface Transaction<T> {
+        T run(Connection db) throws SQLException;
+    }
+
+    private <T> T transaction(Transaction<T> work) throws SQLException {
+        try (Connection db = pool.getConnection()) {
+            db.setAutoCommit(false);
             try {
-                // Cargar el driver manualmente para evitar problemas de "No suitable driver"
-                Class.forName("org.h2.Driver");
-                connection = DriverManager.getConnection(url, "sa", "");
-                createTables();
-            } catch (ClassNotFoundException | SQLException e) {
-                e.printStackTrace();
-                connection = null;
+                T result = work.run(db);
+                db.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                try { db.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
+                throw e;
             }
         }
     }
 
-    private static void createTables() throws SQLException {
-        if (connection == null) return;
-        String shortcuts = "CREATE TABLE IF NOT EXISTS shortcuts (" +
-                "id INT AUTO_INCREMENT PRIMARY KEY," +
-                "name VARCHAR(32) NOT NULL," +
-                "description VARCHAR(100)," +
-                "icon VARCHAR(32) DEFAULT 'CHEST'," +
-                "world VARCHAR(32) NOT NULL," +
-                "x DOUBLE NOT NULL," +
-                "y DOUBLE NOT NULL," +
-                "z DOUBLE NOT NULL," +
-                "yaw FLOAT NOT NULL," +
-                "pitch FLOAT NOT NULL" +
-                ")";
-        String slots = "CREATE TABLE IF NOT EXISTS slots (" +
-                "slot_index INT PRIMARY KEY," +
-                "shortcut_id INT NOT NULL," +
-                "expires BIGINT NOT NULL," +
-                "owner VARCHAR(32) NOT NULL," +
-                "purchased BIGINT NOT NULL" +
-                ")";
-        String clicks = "CREATE TABLE IF NOT EXISTS clicks (" +
-                "slot_index INT NOT NULL," +
-                "timestamp BIGINT NOT NULL" +
-                ")";
-        connection.createStatement().executeUpdate(shortcuts);
-        connection.createStatement().executeUpdate(slots);
-        connection.createStatement().executeUpdate(clicks);
-        try {
-            connection.createStatement().executeUpdate("ALTER TABLE slots ADD COLUMN IF NOT EXISTS owner VARCHAR(32) NOT NULL DEFAULT ''");
-        } catch (SQLException ignore) {}
-        try {
-            connection.createStatement().executeUpdate("ALTER TABLE shortcuts ADD COLUMN IF NOT EXISTS icon VARCHAR(32) DEFAULT 'CHEST'");
-        } catch (SQLException ignore) {}
-        try {
-            connection.createStatement().executeUpdate("ALTER TABLE slots ADD COLUMN IF NOT EXISTS purchased BIGINT NOT NULL DEFAULT 0");
-        } catch (SQLException ignore) {}
-    }
-
-    public static boolean isConnected() {
-        return connection != null;
-    }
-
-    public static List<Shortcut> getShortcuts() {
-        List<Shortcut> list = new ArrayList<>();
-        if (connection == null) return list;
-        try (PreparedStatement ps = connection.prepareStatement("SELECT * FROM shortcuts")) {
-            ResultSet rs = ps.executeQuery();
-            while (rs.next()) {
-                Location loc = new Location(Bukkit.getWorld(rs.getString("world")),
-                        rs.getDouble("x"), rs.getDouble("y"), rs.getDouble("z"),
-                        rs.getFloat("yaw"), rs.getFloat("pitch"));
-                Shortcut sc = new Shortcut(
-                        rs.getInt("id"),
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        loc,
-                        Material.valueOf(rs.getString("icon")));
-                list.add(sc);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return list;
-    }
-
-    public static int createShortcut(String name, String description, Location loc, Material icon) {
-        if (connection == null) return -1;
-        String sql = "INSERT INTO shortcuts(name, description, icon, world, x, y, z, yaw, pitch) VALUES(?,?,?,?,?,?,?,?,?)";
-        try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-            ps.setString(1, name);
-            ps.setString(2, description);
-            ps.setString(3, icon.name());
-            ps.setString(4, loc.getWorld().getName());
-            ps.setDouble(5, loc.getX());
-            ps.setDouble(6, loc.getY());
-            ps.setDouble(7, loc.getZ());
-            ps.setFloat(8, loc.getYaw());
-            ps.setFloat(9, loc.getPitch());
-            ps.executeUpdate();
-            ResultSet rs = ps.getGeneratedKeys();
-            if (rs.next()) {
-                return rs.getInt(1);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return -1;
-    }
-
-    private static void cleanExpiredSlots() {
-        if (connection == null) return;
-        String sql = "DELETE FROM slots WHERE expires <= ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+    public Map<Integer, Slot> activeSlots(String owner) throws SQLException {
+        String sql = """
+                SELECT s.slot_index, s.owner, s.expires, s.purchased, s.weekly, s.credits, sc.*
+                FROM slots s JOIN shortcuts sc ON sc.id=s.shortcut_id WHERE s.expires>?
+                """ + (owner == null ? "" : " AND s.owner=?") + " ORDER BY s.slot_index";
+        try (Connection db = pool.getConnection(); PreparedStatement ps = db.prepareStatement(sql)) {
             ps.setLong(1, System.currentTimeMillis());
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static void cleanupExpiredSlotsPublic() {
-        cleanExpiredSlots();
-    }
-
-    public static boolean isSlotOccupied(int slotIndex) {
-        cleanExpiredSlots();
-        if (connection == null) return false;
-        String sql = "SELECT 1 FROM slots WHERE slot_index = ? AND expires > ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ps.setLong(2, System.currentTimeMillis());
-            ResultSet rs = ps.executeQuery();
-            return rs.next();
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return false;
-    }
-
-    public static int getRemainingDays(int slotIndex) {
-        cleanExpiredSlots();
-        if (connection == null) return 0;
-        String sql = "SELECT expires FROM slots WHERE slot_index = ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                long expires = rs.getLong("expires");
-                long diff = expires - System.currentTimeMillis();
-                return (int) Math.ceil(diff / 86400000.0);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return 0;
-    }
-
-    public static String getSlotOwner(int slotIndex) {
-        cleanExpiredSlots();
-        if (connection == null) return null;
-        String sql = "SELECT owner FROM slots WHERE slot_index = ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                return rs.getString("owner");
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return null;
-    }
-
-    public static long getSlotPurchaseTime(int slotIndex) {
-        cleanExpiredSlots();
-        if (connection == null) return 0L;
-        String sql = "SELECT purchased FROM slots WHERE slot_index = ?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                return rs.getLong("purchased");
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return 0L;
-    }
-
-    public static void recordClick(int slotIndex) {
-        if (connection == null) return;
-        String sql = "INSERT INTO clicks(slot_index, timestamp) VALUES(?,?)";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ps.setLong(2, System.currentTimeMillis());
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static java.util.Map<Integer, Shortcut> getOwnedShortcuts(String player) {
-        cleanExpiredSlots();
-        java.util.Map<Integer, Shortcut> map = new java.util.LinkedHashMap<>();
-        if (connection == null) return map;
-        String sql = "SELECT s.slot_index, sc.* FROM slots s JOIN shortcuts sc ON s.shortcut_id = sc.id WHERE s.owner = ? AND s.expires > ? ORDER BY s.slot_index";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setString(1, player);
-            ps.setLong(2, System.currentTimeMillis());
-            ResultSet rs = ps.executeQuery();
-            while (rs.next()) {
-                Location loc = new Location(Bukkit.getWorld(rs.getString("world")),
-                        rs.getDouble("x"), rs.getDouble("y"), rs.getDouble("z"),
-                        rs.getFloat("yaw"), rs.getFloat("pitch"));
-                Shortcut sc = new Shortcut(
-                        rs.getInt("id"),
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        loc,
-                        Material.valueOf(rs.getString("icon")));
-                map.put(rs.getInt("slot_index"), sc);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return map;
-    }
-
-    public static void updateShortcutBySlot(int slotIndex, String name, String description, Location loc, Material icon) {
-        if (connection == null) return;
-        String getId = "SELECT shortcut_id FROM slots WHERE slot_index = ?";
-        try (PreparedStatement ps = connection.prepareStatement(getId)) {
-            ps.setInt(1, slotIndex);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                int id = rs.getInt(1);
-                String sql = "UPDATE shortcuts SET name=?, description=?, icon=?, world=?, x=?, y=?, z=?, yaw=?, pitch=? WHERE id=?";
-                try (PreparedStatement ps2 = connection.prepareStatement(sql)) {
-                    ps2.setString(1, name);
-                    ps2.setString(2, description);
-                    ps2.setString(3, icon.name());
-                    ps2.setString(4, loc.getWorld().getName());
-                    ps2.setDouble(5, loc.getX());
-                    ps2.setDouble(6, loc.getY());
-                    ps2.setDouble(7, loc.getZ());
-                    ps2.setFloat(8, loc.getYaw());
-                    ps2.setFloat(9, loc.getPitch());
-                    ps2.setInt(10, id);
-                    ps2.executeUpdate();
+            if (owner != null) ps.setString(2, owner);
+            Map<Integer, Slot> slots = new LinkedHashMap<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    int index = rs.getInt("slot_index");
+                    var weekly = rs.getBigDecimal("weekly");
+                    Tariff tariff = weekly == null ? null : new Tariff(rs.getBoolean("credits"), weekly);
+                    Position position = new Position(rs.getString("world"), rs.getDouble("x"), rs.getDouble("y"),
+                            rs.getDouble("z"), rs.getFloat("yaw"), rs.getFloat("pitch"));
+                    slots.put(index, new Slot(index, rs.getInt("id"), rs.getString("owner"), rs.getLong("purchased"),
+                            rs.getLong("expires"), tariff, rs.getString("name"), Objects.toString(rs.getString("description"), ""),
+                            rs.getString("icon"), position));
                 }
             }
-        } catch (SQLException e) {
-            e.printStackTrace();
+            return slots;
         }
     }
 
-    public static void purchaseSlot(int slotIndex, int weeks, String playerName, Location loc) {
-        if (connection == null) return;
-        int shortcutId = createShortcut(playerName, "Tienda de " + playerName, loc, Material.CHEST);
-        if (shortcutId == -1) return;
-        long expires = System.currentTimeMillis() + weeks * 7L * 24L * 60L * 60L * 1000L;
-        long purchased = System.currentTimeMillis();
-        String sql;
-        if ("mysql".equals(dbType)) {
-            sql = "INSERT INTO slots(slot_index, shortcut_id, expires, owner, purchased) VALUES(?,?,?,?,?) " +
-                    "ON DUPLICATE KEY UPDATE shortcut_id=VALUES(shortcut_id), expires=VALUES(expires), owner=VALUES(owner), purchased=VALUES(purchased)";
-        } else {
-            sql = "MERGE INTO slots KEY(slot_index) VALUES(?,?,?,?,?)";
+    public void cleanup() throws SQLException {
+        transaction(db -> {
+            try (PreparedStatement ps = db.prepareStatement("""
+                    DELETE FROM slots WHERE expires<=?
+                    AND NOT EXISTS (SELECT 1 FROM pending_operations p WHERE p.slot_index=slots.slot_index)
+                    """)) {
+                ps.setLong(1, System.currentTimeMillis());
+                ps.executeUpdate();
+            }
+            try (Statement s = db.createStatement()) {
+                s.executeUpdate("DELETE FROM shortcuts WHERE NOT EXISTS (SELECT 1 FROM slots WHERE shortcut_id=shortcuts.id)");
+            }
+            return null;
+        });
+    }
+
+    // Lock and validate the menu snapshot before authorizing an edit or a payment.
+    private static boolean matches(Connection db, int index, int id, String owner, long expires) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT shortcut_id, owner, expires FROM slots WHERE slot_index=? FOR UPDATE")) {
+            ps.setInt(1, index);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return id == 0;
+                if (rs.getLong("expires") <= System.currentTimeMillis()) {
+                    if (id != 0) return false;
+                    delete(db, index, rs.getInt("shortcut_id"));
+                    return true;
+                }
+                return rs.getInt("shortcut_id") == id && owner.equalsIgnoreCase(rs.getString("owner"))
+                        && expires == rs.getLong("expires");
+            }
         }
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ps.setInt(2, shortcutId);
-            ps.setLong(3, expires);
-            ps.setString(4, playerName);
-            ps.setLong(5, purchased);
+    }
+
+    public boolean reserve(Order order) throws SQLException {
+        return transaction(db -> {
+            try (PreparedStatement ps = db.prepareStatement("""
+                    INSERT INTO pending_operations(slot_index, token, shortcut_id, owner, credits, amount, weeks, created_at)
+                    VALUES(?,?,?,?,?,?,?,?)
+                    """)) {
+                ps.setInt(1, order.index());
+                ps.setString(2, order.token().toString());
+                ps.setInt(3, order.contractId());
+                ps.setString(4, order.owner());
+                ps.setBoolean(5, order.tariff().credits());
+                ps.setBigDecimal(6, order.amount());
+                ps.setInt(7, order.weeks());
+                ps.setLong(8, System.currentTimeMillis());
+                try {
+                    ps.executeUpdate();
+                } catch (SQLException conflict) {
+                    if ("23505".equals(conflict.getSQLState()) || conflict.getErrorCode() == 1062) return false;
+                    throw conflict;
+                }
+            }
+            if (matches(db, order.index(), order.contractId(), order.owner(), order.expires())) return true;
+            release(db, order);
+            return false;
+        });
+    }
+
+    public boolean isPending(Order order) throws SQLException {
+        try (Connection db = pool.getConnection();
+             PreparedStatement ps = db.prepareStatement("SELECT 1 FROM pending_operations WHERE slot_index=? AND token=? FOR UPDATE")) {
+            ps.setInt(1, order.index());
+            ps.setString(2, order.token().toString());
+            try (ResultSet rows = ps.executeQuery()) { return rows.next(); }
+        }
+    }
+
+    public void cancel(Order order) throws SQLException {
+        transaction(db -> { release(db, order); return null; });
+    }
+
+    private static void release(Connection db, Order order) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement("DELETE FROM pending_operations WHERE slot_index=? AND token=?")) {
+            ps.setInt(1, order.index());
+            ps.setString(2, order.token().toString());
+            requireOne(ps);
+        }
+    }
+
+    public void complete(Order order) throws SQLException {
+        transaction(db -> {
+            // Deleting the token and publishing the slot are one commit. A rollback retains the reservation.
+            release(db, order);
+            if (order.refund()) {
+                delete(db, order.index(), order.contractId());
+            } else if (order.newContract()) {
+                insert(db, order);
+            } else {
+                try (PreparedStatement ps = db.prepareStatement(
+                        "UPDATE slots SET expires=expires+? WHERE slot_index=? AND shortcut_id=? AND owner=? AND expires=?")) {
+                    ps.setLong(1, order.weeks() * Slot.WEEK);
+                    ps.setInt(2, order.index());
+                    ps.setInt(3, order.contractId());
+                    ps.setString(4, order.owner());
+                    ps.setLong(5, order.expires());
+                    requireOne(ps);
+                }
+            }
+            return null;
+        });
+    }
+
+    private static void insert(Connection db, Order order) throws SQLException {
+        int id;
+        try (PreparedStatement ps = db.prepareStatement("""
+                INSERT INTO shortcuts(name,description,world,x,y,z,yaw,pitch) VALUES(?,?,?,?,?,?,?,?)
+                """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, order.owner());
+            ps.setString(2, order.description());
+            bindPosition(ps, 3, order.position());
+            requireOne(ps);
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (!keys.next()) throw new SQLException("Missing shortcut ID");
+                id = keys.getInt(1);
+            }
+        }
+        long now = System.currentTimeMillis();
+        try (PreparedStatement ps = db.prepareStatement("""
+                INSERT INTO slots(slot_index, shortcut_id, expires, owner, purchased, credits, weekly)
+                VALUES(?,?,?,?,?,?,?)
+                """)) {
+            ps.setInt(1, order.index());
+            ps.setInt(2, id);
+            ps.setLong(3, now + order.weeks() * Slot.WEEK);
+            ps.setString(4, order.owner());
+            ps.setLong(5, now);
+            ps.setBoolean(6, order.tariff().credits());
+            ps.setBigDecimal(7, order.tariff().weekly());
+            requireOne(ps);
+        }
+    }
+
+    private static void delete(Connection db, int index, int id) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement("DELETE FROM slots WHERE slot_index=? AND shortcut_id=?")) {
+            ps.setInt(1, index);
+            ps.setInt(2, id);
+            requireOne(ps);
+        }
+        try (PreparedStatement ps = db.prepareStatement("DELETE FROM shortcuts WHERE id=?")) {
+            ps.setInt(1, id);
+            requireOne(ps);
+        }
+    }
+
+    private static void requireOne(PreparedStatement ps) throws SQLException {
+        if (ps.executeUpdate() != 1) throw new SQLException("Expected exactly one affected row");
+    }
+
+    private static void bindPosition(PreparedStatement ps, int offset, Position position) throws SQLException {
+        ps.setString(offset, position.world());
+        ps.setDouble(offset + 1, position.x());
+        ps.setDouble(offset + 2, position.y());
+        ps.setDouble(offset + 3, position.z());
+        ps.setFloat(offset + 4, position.yaw());
+        ps.setFloat(offset + 5, position.pitch());
+    }
+
+    public boolean edit(Slot slot, String name, String description, String icon, Position position) throws SQLException {
+        return transaction(db -> {
+            if (!matches(db, slot.index(), slot.id(), slot.owner(), slot.expires())) return false;
+            String fields = position != null ? "world=?, x=?, y=?, z=?, yaw=?, pitch=?"
+                    : icon != null ? "icon=?" : "name=?, description=?";
+            try (PreparedStatement ps = db.prepareStatement("UPDATE shortcuts SET " + fields + " WHERE id=?")) {
+                int last;
+                if (position != null) {
+                    bindPosition(ps, 1, position);
+                    last = 7;
+                } else if (icon != null) {
+                    ps.setString(1, icon);
+                    last = 2;
+                } else {
+                    ps.setString(1, name);
+                    ps.setString(2, description);
+                    last = 3;
+                }
+                ps.setInt(last, slot.id());
+                requireOne(ps);
+                return true;
+            }
+        });
+    }
+
+    public void recordClick(int index, long timestamp) throws SQLException {
+        try (Connection db = pool.getConnection();
+             PreparedStatement ps = db.prepareStatement("INSERT INTO clicks(slot_index, timestamp) VALUES(?,?)")) {
+            ps.setInt(1, index);
+            ps.setLong(2, timestamp);
             ps.executeUpdate();
-        } catch (SQLException e) {
-            e.printStackTrace();
         }
     }
 
-    public static List<Shortcut> getActiveShortcuts() {
-        return new ArrayList<>(getActiveShortcutMap().values());
-    }
-
-    public static java.util.Map<Integer, Shortcut> getActiveShortcutMap() {
-        cleanExpiredSlots();
-        java.util.Map<Integer, Shortcut> map = new java.util.LinkedHashMap<>();
-        if (connection == null) return map;
-        String sql = "SELECT s.slot_index, sc.* FROM slots s JOIN shortcuts sc ON s.shortcut_id = sc.id " +
-                "WHERE s.expires > ? ORDER BY s.slot_index";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setLong(1, System.currentTimeMillis());
-            ResultSet rs = ps.executeQuery();
-            while (rs.next()) {
-                Location loc = new Location(Bukkit.getWorld(rs.getString("world")),
-                        rs.getDouble("x"), rs.getDouble("y"), rs.getDouble("z"),
-                        rs.getFloat("yaw"), rs.getFloat("pitch"));
-                Shortcut sc = new Shortcut(
-                        rs.getInt("id"),
-                        rs.getString("name"),
-                        rs.getString("description"),
-                        loc,
-                        Material.valueOf(rs.getString("icon")));
-                map.put(rs.getInt("slot_index"), sc);
+    /** One indexed range count per displayed bucket, fetched in a single round trip. */
+    public Map<Integer, Long> counts(int index, long since, Map<Integer, long[]> ranges) throws SQLException {
+        Map<Integer, Long> counts = new LinkedHashMap<>();
+        if (ranges.isEmpty()) return counts;
+        String part = "SELECT CAST(? AS DECIMAL(10,0)) AS bucket, COUNT(*) AS total FROM clicks WHERE slot_index=? AND timestamp>=? AND timestamp<?";
+        String sql = String.join(" UNION ALL ", Collections.nCopies(ranges.size(), part));
+        try (Connection db = pool.getConnection(); PreparedStatement ps = db.prepareStatement(sql)) {
+            int i = 1;
+            for (var entry : ranges.entrySet()) {
+                ps.setInt(i++, entry.getKey());
+                ps.setInt(i++, index);
+                ps.setLong(i++, Math.max(since, entry.getValue()[0]));
+                ps.setLong(i++, entry.getValue()[1]);
             }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return map;
-    }
-
-    public static void extendSlot(int slotIndex, int weeks) {
-        if (connection == null) return;
-        String sql = "UPDATE slots SET expires = expires + ? WHERE slot_index = ?";
-        long add = weeks * 7L * 24L * 60L * 60L * 1000L;
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setLong(1, add);
-            ps.setInt(2, slotIndex);
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static void updateIconBySlot(int slotIndex, Material icon) {
-        if (connection == null) return;
-        String getId = "SELECT shortcut_id FROM slots WHERE slot_index = ?";
-        try (PreparedStatement ps = connection.prepareStatement(getId)) {
-            ps.setInt(1, slotIndex);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                int id = rs.getInt(1);
-                try (PreparedStatement ps2 = connection.prepareStatement("UPDATE shortcuts SET icon=? WHERE id=?")) {
-                    ps2.setString(1, icon.name());
-                    ps2.setInt(2, id);
-                    ps2.executeUpdate();
-                }
+            try (ResultSet rows = ps.executeQuery()) {
+                while (rows.next()) counts.put(rows.getInt(1), rows.getLong(2));
             }
-        } catch (SQLException e) {
-            e.printStackTrace();
         }
-    }
-
-    public static void deleteSlot(int slotIndex) {
-        if (connection == null) return;
-        String select = "SELECT shortcut_id FROM slots WHERE slot_index = ?";
-        try (PreparedStatement ps = connection.prepareStatement(select)) {
-            ps.setInt(1, slotIndex);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                int id = rs.getInt(1);
-                try (PreparedStatement ps2 = connection.prepareStatement("DELETE FROM slots WHERE slot_index = ?")) {
-                    ps2.setInt(1, slotIndex);
-                    ps2.executeUpdate();
-                }
-                try (PreparedStatement ps3 = connection.prepareStatement("DELETE FROM shortcuts WHERE id = ?")) {
-                    ps3.setInt(1, id);
-                    ps3.executeUpdate();
-                }
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static java.util.Map<Integer, Integer> getClicksPerYear(int slotIndex, long since) {
-        java.util.Map<Integer, Integer> map = new java.util.LinkedHashMap<>();
-        if (connection == null) return map;
-        String sql = "SELECT timestamp FROM clicks WHERE slot_index=? AND timestamp>=?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ps.setLong(2, since);
-            ResultSet rs = ps.executeQuery();
-            while (rs.next()) {
-                long ts = rs.getLong(1);
-                java.time.LocalDateTime dt = java.time.Instant.ofEpochMilli(ts)
-                        .atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
-                int year = dt.getYear();
-                map.put(year, map.getOrDefault(year, 0) + 1);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return map;
-    }
-
-    public static java.util.Map<Integer, Integer> getClicksPerMonth(int slotIndex, int year, long since) {
-        java.util.Map<Integer, Integer> map = new java.util.LinkedHashMap<>();
-        if (connection == null) return map;
-        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
-        long start = java.time.LocalDate.of(year, 1, 1).atStartOfDay(zone).toInstant().toEpochMilli();
-        long end = java.time.LocalDate.of(year + 1, 1, 1).atStartOfDay(zone).toInstant().toEpochMilli();
-        start = Math.max(start, since);
-        String sql = "SELECT timestamp FROM clicks WHERE slot_index=? AND timestamp>=? AND timestamp<?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ps.setLong(2, start);
-            ps.setLong(3, end);
-            ResultSet rs = ps.executeQuery();
-            while (rs.next()) {
-                long ts = rs.getLong(1);
-                java.time.LocalDateTime dt = java.time.Instant.ofEpochMilli(ts)
-                        .atZone(zone).toLocalDateTime();
-                int month = dt.getMonthValue();
-                map.put(month, map.getOrDefault(month, 0) + 1);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return map;
-    }
-
-    public static java.util.Map<Integer, Integer> getClicksPerWeek(int slotIndex, int year, int month, long since) {
-        java.util.Map<Integer, Integer> map = new java.util.LinkedHashMap<>();
-        if (connection == null) return map;
-        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
-        java.time.LocalDate first = java.time.LocalDate.of(year, month, 1);
-        long start = first.atStartOfDay(zone).toInstant().toEpochMilli();
-        long end = first.plusMonths(1).atStartOfDay(zone).toInstant().toEpochMilli();
-        start = Math.max(start, since);
-        String sql = "SELECT timestamp FROM clicks WHERE slot_index=? AND timestamp>=? AND timestamp<?";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setInt(1, slotIndex);
-            ps.setLong(2, start);
-            ps.setLong(3, end);
-            ResultSet rs = ps.executeQuery();
-            java.time.temporal.WeekFields wf = java.time.temporal.WeekFields.ISO;
-            while (rs.next()) {
-                long ts = rs.getLong(1);
-                java.time.LocalDateTime dt = java.time.Instant.ofEpochMilli(ts)
-                        .atZone(zone).toLocalDateTime();
-                int week = dt.get(wf.weekOfMonth());
-                map.put(week, map.getOrDefault(week, 0) + 1);
-            }
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
-        return map;
+        return counts;
     }
 }

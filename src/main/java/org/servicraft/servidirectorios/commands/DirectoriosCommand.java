@@ -6,10 +6,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 import org.bukkit.ChatColor;
-import org.servicraft.servidirectorios.Servidirectorios;
-import org.servicraft.servidirectorios.gui.BuySlotGUI;
-import org.servicraft.servidirectorios.gui.ShortcutMenu;
-import org.servicraft.servidirectorios.gui.EditListGUI;
+import org.servicraft.servidirectorios.gui.DirectoryMenus;
 import org.servicraft.servidirectorios.util.Message;
 
 import java.util.ArrayList;
@@ -17,10 +14,10 @@ import java.util.List;
 
 public class DirectoriosCommand implements CommandExecutor, TabCompleter {
 
-    private final Servidirectorios plugin;
+    private final DirectoryMenus menus;
 
-    public DirectoriosCommand(Servidirectorios plugin) {
-        this.plugin = plugin;
+    public DirectoriosCommand(DirectoryMenus menus) {
+        this.menus = menus;
     }
 
     @Override
@@ -34,28 +31,28 @@ public class DirectoriosCommand implements CommandExecutor, TabCompleter {
         Player player = (Player) sender;
 
         if (args.length == 0) {
-            ShortcutMenu.open(player);
+            menus.directory(player, 1, false);
             return true;
         }
 
         if (args[0].equalsIgnoreCase("tiendas")) {
-            BuySlotGUI.open(player, 1);
+            menus.promoted(player, 1);
             return true;
         }
 
         if (args[0].equalsIgnoreCase("comprar")) {
             // Subcomando /directorios comprar: abrir el menú para comprar directorios
-            BuySlotGUI.open(player, 1);
+            menus.promoted(player, 1);
             return true;
         }
 
         if (args[0].equalsIgnoreCase("estadisticas")) {
-            org.servicraft.servidirectorios.gui.StatsListGUI.open(player);
+            menus.owned(player, true);
             return true;
         }
 
         if (args[0].equalsIgnoreCase("editar")) {
-            EditListGUI.open(player);
+            menus.owned(player, false);
             return true;
         }
 

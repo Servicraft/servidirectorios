@@ -2,6 +2,8 @@ name: Servidirectorios
 main: org.servicraft.servidirectorios.Servidirectorios
 version: "1.0.0"
 api-version: 1.21.3
+depend: [Vault]
+softdepend: [LeaderOS]
 commands:
     directorios:
       description: Abre el menú principal de directorios (atajos y tiendas).
